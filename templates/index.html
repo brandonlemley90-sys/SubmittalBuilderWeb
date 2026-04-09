@@ -207,6 +207,24 @@
 </div>
 
 <!-- ═══════════════════════════════════════════════════════════
+     PROMPT MODAL (for build prompts requiring user input)
+═══════════════════════════════════════════════════════════ -->
+<div id="promptModal" class="hidden fixed inset-0 z-[70] flex items-center justify-center bg-black/90 backdrop-blur-md p-4">
+    <div class="bg-zinc-800 border-2 border-[#008751] rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+        <div class="bg-[#008751] px-6 py-4 flex items-center justify-between">
+            <h3 id="promptTitle" class="text-xs font-black text-white uppercase tracking-[0.2em]">Action Required</h3>
+            <button onclick="closePromptModal()" class="text-white/70 hover:text-white text-sm font-bold border border-white/20 px-3 py-1 rounded">Close</button>
+        </div>
+        <div class="p-6">
+            <p id="promptMessage" class="text-sm text-gray-300 leading-relaxed mb-4"></p>
+            <div id="promptInputContainer" class="mt-4">
+                <!-- Dynamic content based on prompt type -->
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
      JOB LOGS MODAL
 ═══════════════════════════════════════════════════════════ -->
 <div id="logsModal" class="hidden fixed inset-0 z-[60] flex items-center justify-center bg-black/90 backdrop-blur-md p-4">
@@ -921,6 +939,119 @@ function viewLogs(jobId, encodedLogs) {
 // Auto-refresh every 10 seconds
 setInterval(refreshJobs, 10000);
 refreshJobs();
+
+// ─── PROMPT MODAL ──────────────────────────────────────────────────
+let promptPollInterval = null;
+
+function showPromptModal(prompts) {
+    if (!prompts || prompts.length === 0) return;
+    
+    const prompt = prompts[0]; // Handle first pending prompt
+    const modal = document.getElementById('promptModal');
+    const title = document.getElementById('promptTitle');
+    const message = document.getElementById('promptMessage');
+    const inputContainer = document.getElementById('promptInputContainer');
+    const promptInput = document.getElementById('promptInput');
+    const confirmBtn = document.getElementById('promptConfirmBtn');
+    
+    // Set prompt type-specific UI
+    let promptType = prompt.type.toUpperCase();
+    title.textContent = `Action Required: ${promptType}`;
+    message.textContent = prompt.message;
+    
+    // Configure input based on prompt type
+    inputContainer.innerHTML = '';
+    if (promptType === 'YN') {
+        const btnContainer = document.createElement('div');
+        btnContainer.className = 'flex gap-3 mt-4';
+        btnContainer.innerHTML = `
+            <button onclick="submitPromptResponse(${prompt.id}, 'Y')" class="flex-1 bg-[#008751] hover:bg-[#006e42] text-white font-black py-3 rounded-lg uppercase text-xs tracking-widest border border-[#00a865]">Yes</button>
+            <button onclick="submitPromptResponse(${prompt.id}, 'N')" class="flex-1 bg-zinc-700 hover:bg-zinc-600 text-white font-black py-3 rounded-lg uppercase text-xs tracking-widest border border-zinc-500">No</button>
+        `;
+        inputContainer.appendChild(btnContainer);
+    } else if (promptType === 'ENTER') {
+        const btn = document.createElement('button');
+        btn.id = 'promptConfirmBtn';
+        btn.onclick = () => submitPromptResponse(prompt.id, 'CONFIRM');
+        btn.className = 'w-full mt-4 bg-[#008751] hover:bg-[#006e42] text-white font-black py-3 rounded-lg uppercase text-xs tracking-widest border border-[#00a865]';
+        btn.innerHTML = 'Confirm / Proceed ↵';
+        inputContainer.appendChild(btn);
+    } else if (promptType === 'CHOICE') {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.id = 'promptInput';
+        input.className = 'w-full mt-4 bg-zinc-900 border border-zinc-600 rounded-lg px-4 py-3 text-white focus:ring-2 focus:ring-[#008751] outline-none';
+        input.placeholder = 'Enter your choice (e.g., 1, 2, or 3)';
+        inputContainer.appendChild(input);
+        
+        const btn = document.createElement('button');
+        btn.onclick = () => {
+            const val = document.getElementById('promptInput').value.trim();
+            if (val) submitPromptResponse(prompt.id, val);
+        };
+        btn.className = 'w-full mt-3 bg-[#008751] hover:bg-[#006e42] text-white font-black py-3 rounded-lg uppercase text-xs tracking-widest border border-[#00a865]';
+        btn.textContent = 'Submit';
+        inputContainer.appendChild(btn);
+    } else {
+        // Default TEXT input
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.id = 'promptInput';
+        input.className = 'w-full mt-4 bg-zinc-900 border border-zinc-600 rounded-lg px-4 py-3 text-white focus:ring-2 focus:ring-[#008751] outline-none';
+        input.placeholder = 'Enter your response...';
+        inputContainer.appendChild(input);
+        
+        const btn = document.createElement('button');
+        btn.onclick = () => {
+            const val = document.getElementById('promptInput').value.trim();
+            if (val) submitPromptResponse(prompt.id, val);
+        };
+        btn.className = 'w-full mt-3 bg-[#008751] hover:bg-[#006e42] text-white font-black py-3 rounded-lg uppercase text-xs tracking-widest border border-[#00a865]';
+        btn.textContent = 'Submit';
+        inputContainer.appendChild(btn);
+    }
+    
+    modal.classList.remove('hidden');
+}
+
+function closePromptModal() {
+    document.getElementById('promptModal').classList.add('hidden');
+}
+
+async function submitPromptResponse(promptId, response) {
+    try {
+        const res = await fetch('/api/user/submit_prompt_response', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({prompt_id: promptId, response: response})
+        });
+        const data = await res.json();
+        if (data.status === 'success') {
+            closePromptModal();
+            showSuccess('✅ Response submitted. Build continuing...');
+        } else {
+            showSuccess('❌ Failed to submit response. Please try again.');
+        }
+    } catch (e) {
+        showSuccess('❌ Network error submitting response.');
+    }
+}
+
+async function checkPendingPrompts() {
+    try {
+        const res = await fetch('/api/user/pending_prompts');
+        const data = await res.json();
+        if (data.prompts && data.prompts.length > 0) {
+            showPromptModal(data.prompts);
+        }
+    } catch (e) {
+        // Silent fail - will retry on next poll
+    }
+}
+
+// Start polling for prompts every 3 seconds when page loads
+checkPendingPrompts();
+promptPollInterval = setInterval(checkPendingPrompts, 3000);
 
 // ─── SUCCESS MODAL ──────────────────────────────────────────────────
 function showSuccess(msg) {
