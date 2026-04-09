@@ -98,6 +98,16 @@ def init_db():
             c.execute("INSERT OR IGNORE INTO worker_ping (id, last_ping) VALUES (1, NULL)")
         except Exception:
             pass
+        # User prompts during build - stores prompts that need user response
+        c.execute('''CREATE TABLE IF NOT EXISTS build_prompts (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id      INTEGER,
+            prompt_type TEXT,
+            message     TEXT,
+            response    TEXT,
+            status      TEXT DEFAULT "pending",
+            created     DATETIME DEFAULT CURRENT_TIMESTAMP
+        )''')
         # Always guarantee super-admin status for these accounts
         for email in SUPER_ADMINS:
             c.execute("UPDATE users SET is_admin = 1 WHERE email = ?", (email,))
@@ -833,6 +843,127 @@ def worker_upload_result():
             "UPDATE jobs SET status = 'completed', "
             "result_pdf = ?, result_excel = ? WHERE id = ?",
             (pdf_name, excel_name, job_id))
+    return jsonify({"status": "success"})
+
+
+# ─────────────────────────────────────────────────────────────
+# BUILD PROMPT HANDLING (Worker ↔ Browser Real-time Prompts)
+# ─────────────────────────────────────────────────────────────
+
+@app.route('/api/worker/submit_prompt', methods=['POST'])
+def worker_submit_prompt():
+    """
+    Worker posts a prompt that needs user response.
+    Called when builder scripts print ___PROMPT___|type|message
+    """
+    if not _check_worker_auth():
+        return jsonify({"status": "error"}), 401
+    
+    data = request.json
+    job_id = data.get('job_id')
+    prompt_type = data.get('prompt_type', 'ENTER')
+    message = data.get('message', '')
+    
+    with sqlite3.connect(DB_PATH) as conn:
+        cur = conn.execute(
+            "INSERT INTO build_prompts (job_id, prompt_type, message, status) "
+            "VALUES (?, ?, ?, 'pending')",
+            (job_id, prompt_type, message))
+        prompt_id = cur.lastrowid
+    
+    return jsonify({"status": "success", "prompt_id": prompt_id})
+
+
+@app.route('/api/worker/get_prompt_response/<int:prompt_id>')
+def worker_get_prompt_response(prompt_id):
+    """
+    Worker polls this endpoint to check if user has responded to a prompt.
+    Returns the response once available, or {"status": "waiting"} if not yet answered.
+    """
+    if not _check_worker_auth():
+        return jsonify({"status": "error"}), 401
+    
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT response, status FROM build_prompts WHERE id = ?",
+            (prompt_id,)).fetchone()
+    
+    if not row:
+        return jsonify({"status": "error", "message": "Prompt not found"}), 404
+    
+    response, status = row
+    if status == 'answered' and response is not None:
+        return jsonify({"status": "success", "response": response})
+    else:
+        return jsonify({"status": "waiting"})
+
+
+@app.route('/api/user/pending_prompts')
+def user_pending_prompts():
+    """
+    Browser polls this to get any pending prompts for the current user's active job.
+    Returns list of prompts that need user input.
+    """
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
+    
+    user_email = session['user_email']
+    
+    with sqlite3.connect(DB_PATH) as conn:
+        # Get the user's currently processing job
+        job = conn.execute(
+            "SELECT id FROM jobs WHERE user_email = ? AND status = 'processing' "
+            "ORDER BY timestamp DESC LIMIT 1",
+            (user_email,)).fetchone()
+        
+        if not job:
+            return jsonify({"prompts": []})
+        
+        job_id = job[0]
+        
+        # Get pending prompts for this job
+        prompts = conn.execute(
+            "SELECT id, prompt_type, message, created FROM build_prompts "
+            "WHERE job_id = ? AND status = 'pending' "
+            "ORDER BY created ASC",
+            (job_id,)).fetchall()
+    
+    return jsonify({
+        "prompts": [
+            {"id": p[0], "type": p[1], "message": p[2], "created": p[3]}
+            for p in prompts
+        ]
+    })
+
+
+@app.route('/api/user/submit_prompt_response', methods=['POST'])
+def user_submit_prompt_response():
+    """
+    User submits their response to a prompt from the browser.
+    """
+    if not session.get('logged_in'):
+        return jsonify({"status": "error"}), 401
+    
+    data = request.json
+    prompt_id = data.get('prompt_id')
+    response = data.get('response', '')
+    
+    with sqlite3.connect(DB_PATH) as conn:
+        # Verify this prompt belongs to the user's job
+        job = conn.execute(
+            "SELECT j.id FROM jobs j "
+            "JOIN build_prompts bp ON j.id = bp.job_id "
+            "WHERE j.user_email = ? AND bp.id = ?",
+            (session['user_email'], prompt_id)).fetchone()
+        
+        if not job:
+            return jsonify({"status": "error", "message": "Unauthorized"}), 403
+        
+        conn.execute(
+            "UPDATE build_prompts SET response = ?, status = 'answered' "
+            "WHERE id = ?",
+            (response, prompt_id))
+    
     return jsonify({"status": "success"})
 
 

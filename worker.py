@@ -65,6 +65,13 @@ def cleanup_lock():
 SERVER_URL       = "https://lemley.pythonanywhere.com"   # ← PythonAnywhere site
 MASTER_ADMIN_KEY = "DenierSubmittalsLemley90"
 POLL_INTERVAL    = 10    # seconds between job polls
+SHOW_TERMINAL    = True  # Set to False to run silently in background after testing
+
+# Terminal visibility control
+if not SHOW_TERMINAL:
+    # Hide console window when running in production/background mode
+    import ctypes
+    ctypes.windll.user32.ShowWindow(ctypes.windll.kernel32.GetConsoleWindow(), 0)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -254,19 +261,73 @@ def run_worker():
                         env=env,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
+                        stdin=subprocess.PIPE,  # Enable stdin for prompt responses
                         text=True,
                         encoding="utf-8",
                         errors="replace",
                         bufsize=1
                     )
                     logs = log_buf = ""
+                    current_prompt_id = None
+                    
                     for line in iter(process.stdout.readline, ""):
-                        print(f"   {line.rstrip()}")
-                        logs    += line
-                        log_buf += line
-                        if len(log_buf) >= 3000:
-                            post_log(auth_header, job_id, "processing", log_buf)
-                            log_buf = ""
+                        line_stripped = line.rstrip()
+                        
+                        # Check if this line contains a prompt
+                        if line_stripped.startswith("___PROMPT___|"):
+                            parts = line_stripped.split("|", 2)
+                            if len(parts) >= 3:
+                                prompt_type = parts[1]
+                                message = parts[2]
+                                
+                                # Post prompt to server
+                                try:
+                                    resp = requests.post(
+                                        f"{SERVER_URL}/api/worker/submit_prompt",
+                                        headers=auth_header,
+                                        json={
+                                            "job_id": job_id,
+                                            "prompt_type": prompt_type,
+                                            "message": message
+                                        },
+                                        timeout=10
+                                    )
+                                    if resp.status_code == 200:
+                                        current_prompt_id = resp.json().get("prompt_id")
+                                        print(f"   [PROMPT] Waiting for user response...")
+                                        
+                                        # Poll for user response
+                                        while True:
+                                            time.sleep(2)  # Poll every 2 seconds
+                                            check_resp = requests.get(
+                                                f"{SERVER_URL}/api/worker/get_prompt_response/{current_prompt_id}",
+                                                headers=auth_header,
+                                                timeout=10
+                                            )
+                                            if check_resp.status_code == 200:
+                                                check_data = check_resp.json()
+                                                if check_data.get("status") == "success":
+                                                    user_response = check_data.get("response", "")
+                                                    print(f"   [PROMPT] User responded: {user_response}")
+                                                    process.stdin.write(user_response + "\n")
+                                                    process.stdin.flush()
+                                                    current_prompt_id = None
+                                                    break
+                                                elif check_data.get("status") == "waiting":
+                                                    continue
+                                except Exception as e:
+                                    print(f"   [WARN] Prompt handling error: {e}")
+                                    # Fall back to allowing process to continue
+                                    process.stdin.write("\n")
+                                    process.stdin.flush()
+                        else:
+                            print(f"   {line_stripped}")
+                            logs    += line
+                            log_buf += line
+                            if len(log_buf) >= 3000:
+                                post_log(auth_header, job_id, "processing", log_buf)
+                                log_buf = ""
+                    
                     process.wait()
                     if log_buf:
                         post_log(auth_header, job_id, "processing", log_buf)
